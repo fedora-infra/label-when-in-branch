@@ -17,12 +17,15 @@ inputs:
     description: "The Github/Forgejo Token"
     required: true
   exclude_bots:
-    description: "Do not act on issues and PRs created by bots"
+    description: "Do not act on issues and PRs created by bots (GitHub only)"
     default: "true"
   server_type:
-    description: "Server type ('github' or 'forgejo' / 'gitea'). Defaults to auto-detect."
+    description: "Server type ('auto', 'github', 'forgejo', or 'gitea'). Defaults to 'auto'."
     required: false
     default: "auto"
+  label_color:
+    description: "Optional hex color when creating a missing label (defaults to #ededed on Forgejo)."
+    required: false
 
 branding:
   icon: tag

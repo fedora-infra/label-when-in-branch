@@ -14,11 +14,41 @@ const CLOSE_KEYWORDS = [
   "resolved"
 ].map(kw => new RegExp(`${kw}\\s*:?\\s*#(\\d+)`, "ig"))
 
+const VALID_SERVER_TYPES = new Set(["auto", "github", "forgejo", "gitea"])
+const MAX_FORGEJO_PR_PAGES = 10
+const DEFAULT_FORGEJO_LABEL_COLOR = "#ededed"
+
 function getClosedIssues(message: string): number[] {
   const matches = CLOSE_KEYWORDS.map(kw => message.matchAll(kw))
   return matches
     .map(matchList => Array.from(matchList, m => parseInt(m[1])))
     .flat()
+}
+
+export function detectForgejo(
+  serverTypeInput: string,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const normalized = (serverTypeInput || "auto").toLowerCase()
+  if (!VALID_SERVER_TYPES.has(normalized)) {
+    core.warning(
+      `Unrecognized server_type "${serverTypeInput}", falling back to auto-detection.`
+    )
+  }
+
+  if (normalized === "forgejo" || normalized === "gitea") {
+    return true
+  }
+  if (normalized === "github") {
+    return false
+  }
+
+  // Auto-detect Forgejo/Gitea via runner env vars or /api/v1 base URL (GHES uses /api/v3)
+  if (Boolean(env.GITEA_ACTIONS) || Boolean(env.FORGEJO_ACTIONS)) {
+    return true
+  }
+  const apiUrl = (env.GITHUB_API_URL || "").replace(/\/+$/, "")
+  return apiUrl.endsWith("/api/v1")
 }
 
 interface CommitItem {
@@ -35,6 +65,7 @@ interface ForgejoPullRequest {
   number: number
   merge_commit_sha?: string
   head?: { sha?: string }
+  base?: { ref?: string }
 }
 
 /**
@@ -57,17 +88,12 @@ export async function run(): Promise<void> {
     const label = core.getInput("label")
     const token = core.getInput("token")
     const excludeBots = core.getInput("exclude_bots")
-    const serverTypeInput = (
-      core.getInput("server_type") || "auto"
-    ).toLowerCase()
+      ? core.getBooleanInput("exclude_bots")
+      : true
+    const serverTypeInput = core.getInput("server_type") || "auto"
+    const labelColor = core.getInput("label_color")
 
-    const serverUrl = process.env.GITHUB_SERVER_URL || ""
-    const isForgejo =
-      serverTypeInput === "forgejo" ||
-      serverTypeInput === "gitea" ||
-      (serverTypeInput === "auto" &&
-        (Boolean(process.env.GITEA_ACTIONS) ||
-          (serverUrl !== "" && !serverUrl.includes("github.com"))))
+    const isForgejo = detectForgejo(serverTypeInput)
 
     core.info(`Running in ${isForgejo ? "Forgejo/Gitea" : "GitHub"} mode.`)
 
@@ -108,11 +134,7 @@ export async function run(): Promise<void> {
             ? page
             : (page.commits ?? [])
           for (const commit of commits) {
-            if (
-              excludeBots === "true" &&
-              commit.author &&
-              commit.author.type === "Bot"
-            ) {
+            if (excludeBots && commit.author?.type === "Bot") {
               continue
             }
 
@@ -157,7 +179,7 @@ export async function run(): Promise<void> {
     if (commitShas.size === 0 && pushPayload.commits) {
       for (const commit of pushPayload.commits) {
         if (
-          excludeBots === "true" &&
+          excludeBots &&
           (commit.author?.username?.includes("[bot]") ||
             commit.author?.name?.includes("[bot]"))
         ) {
@@ -171,25 +193,38 @@ export async function run(): Promise<void> {
       }
     }
 
-    // On Forgejo/Gitea, look up closed PRs and match their merge or head SHA
+    // On Forgejo/Gitea, scan recently closed PRs instead of /commits/{sha}/pull
+    // to avoid historical Forgejo commit-PR lookup bugs (forgejo#4025, #4190)
+    // and retain compatibility with older Gitea/Forgejo versions.
     if (isForgejo && commitShas.size > 0) {
       try {
-        const closedPRs = await octokit.rest.pulls.list({
+        const unmatchedShas = new Set(commitShas)
+        let pageCount = 0
+        const pullsRoute = ["GET", "/repos/{owner}/{repo}/pulls"].join(" ")
+        for await (const response of octokit.paginate.iterator(pullsRoute, {
           ...reqArgs,
           state: "closed",
-          sort: "updated",
-          direction: "desc",
-          per_page: 100
-        })
-        for (const pr of closedPRs.data) {
-          const forgejoPR = pr as unknown as ForgejoPullRequest
-          const mergeSha = forgejoPR.merge_commit_sha
-          const headSha = forgejoPR.head?.sha
-          if (
-            (mergeSha && commitShas.has(mergeSha)) ||
-            (headSha && commitShas.has(headSha))
-          ) {
-            pullRequests.push(pr.number)
+          sort: "recentclose",
+          limit: 50
+        })) {
+          const prs = response.data as unknown as ForgejoPullRequest[]
+          for (const pr of prs) {
+            if (pr.base?.ref && pr.base.ref !== branch) {
+              continue
+            }
+            const mergeSha = pr.merge_commit_sha
+            const headSha = pr.head?.sha
+            const matchedMerge = mergeSha && unmatchedShas.has(mergeSha)
+            const matchedHead = headSha && unmatchedShas.has(headSha)
+            if (matchedMerge || matchedHead) {
+              pullRequests.push(pr.number)
+              if (matchedMerge) unmatchedShas.delete(mergeSha)
+              if (matchedHead) unmatchedShas.delete(headSha)
+            }
+          }
+          pageCount += 1
+          if (unmatchedShas.size === 0 || pageCount >= MAX_FORGEJO_PR_PAGES) {
+            break
           }
         }
       } catch (err) {
@@ -219,11 +254,25 @@ export async function run(): Promise<void> {
 
     if (!labelObj) {
       core.info(`Label "${label}" does not exist. Creating it...`)
-      const created = await octokit.rest.issues.createLabel({
+      const createParams: {
+        owner: string
+        repo: string
+        name: string
+        color?: string
+      } = {
         ...reqArgs,
-        name: label,
-        color: label.includes("staging") ? "007bff" : "28a745"
-      })
+        name: label
+      }
+      if (labelColor) {
+        // GitHub's createLabel rejects a leading '#', whereas Forgejo accepts it
+        createParams.color = isForgejo
+          ? labelColor
+          : labelColor.replace(/^#/, "")
+      } else if (isForgejo) {
+        // Forgejo's CreateLabelOption requires a color field
+        createParams.color = DEFAULT_FORGEJO_LABEL_COLOR
+      }
+      const created = await octokit.rest.issues.createLabel(createParams)
       labelObj = created.data
     }
 
@@ -232,20 +281,19 @@ export async function run(): Promise<void> {
       try {
         if (isForgejo) {
           // Forgejo API expects array of label IDs
-          await octokit.request(
-            "POST /repos/{owner}/{repo}/issues/{issue_number}/labels",
-            {
-              ...reqArgs,
-              issue_number: issueOrPR,
-              labels: [labelObj.id] as unknown as string[]
-            }
-          )
+          await octokit.request({
+            method: "POST",
+            url: "/repos/{owner}/{repo}/issues/{issue_number}/labels",
+            ...reqArgs,
+            issue_number: issueOrPR,
+            labels: [labelObj.id]
+          })
         } else {
           // GitHub API expects array of label names
           await octokit.rest.issues.addLabels({
             ...reqArgs,
             issue_number: issueOrPR,
-            labels: [label]
+            labels: [labelObj.name]
           })
         }
       } catch (error) {
@@ -261,4 +309,6 @@ export async function run(): Promise<void> {
   }
 }
 
-run()
+if (!process.env.JEST_WORKER_ID) {
+  run()
+}

@@ -94,16 +94,22 @@ jobs:
 - **Runner:** Use your instance's runner label (such as `podman` on Fedora
   Forge, or `docker`).
 - **Token:** `${{ secrets.GITHUB_TOKEN }}` is automatically provided by the
-  Forgejo runner with write permissions.
+  Forgejo runner, though whether it has write permissions to add labels depends
+  on the repository's Actions settings (see the
+  [Forgejo Actions documentation](https://forgejo.org/docs/latest/user/actions/overview/#secrets)).
 
 ## Options
 
 - `branch`: The branch to match against (e.g. `staging`, `stg`, `prod`).
 - `label`: The label to apply (e.g. `deployed:staging`).
 - `token`: GitHub or Forgejo token (pass `${{ secrets.GITHUB_TOKEN }}`).
-- `exclude_bots`: Ignore bot commits (defaults to `true`).
-- `server_type`: Server platform (`auto`, `github`, or `forgejo`). Defaults to
-  `auto`, which automatically detects Forgejo/Gitea environments.
+- `exclude_bots`: Ignore bot commits on GitHub (defaults to `true`). Forgejo's
+  user API does not expose a bot flag, so this option only applies on GitHub.
+- `server_type`: Server platform (`auto`, `github`, `forgejo`, or `gitea`).
+  Defaults to `auto`, which detects Forgejo/Gitea via `GITEA_ACTIONS`,
+  `FORGEJO_ACTIONS`, or a `/api/v1` API URL.
+- `label_color`: Optional hex color used when creating a missing label (Forgejo
+  requires a color when creating labels and defaults to `#ededed` if omitted).
 
 ## Development
 

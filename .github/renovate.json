@@ -1,4 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["local>fedora-infra/shared:renovate-config"]
+  "extends": ["local>fedora-infra/shared:renovate-config"],
+  "packageRules": [
+    {
+      "description": "Keep @actions/core (<3) and @actions/github (<9) on CJS-compatible versions until the action migrates off @vercel/ncc CJS bundling.",
+      "matchPackageNames": ["@actions/core", "@actions/github"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
 }
