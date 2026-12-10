@@ -1882,7 +1882,6 @@ class Context {
         this.action = process.env.GITHUB_ACTION;
         this.actor = process.env.GITHUB_ACTOR;
         this.job = process.env.GITHUB_JOB;
-        this.runAttempt = parseInt(process.env.GITHUB_RUN_ATTEMPT, 10);
         this.runNumber = parseInt(process.env.GITHUB_RUN_NUMBER, 10);
         this.runId = parseInt(process.env.GITHUB_RUN_ID, 10);
         this.apiUrl = (_a = process.env.GITHUB_API_URL) !== null && _a !== void 0 ? _a : `https://api.github.com`;
@@ -29961,6 +29960,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.detectForgejo = detectForgejo;
 exports.run = run;
 const core = __importStar(__nccwpck_require__(7484));
 const github = __importStar(__nccwpck_require__(3228));
@@ -29975,11 +29975,32 @@ const CLOSE_KEYWORDS = [
     "resolves",
     "resolved"
 ].map(kw => new RegExp(`${kw}\\s*:?\\s*#(\\d+)`, "ig"));
+const VALID_SERVER_TYPES = new Set(["auto", "github", "forgejo", "gitea"]);
+const MAX_FORGEJO_PR_PAGES = 10;
+const DEFAULT_FORGEJO_LABEL_COLOR = "#ededed";
 function getClosedIssues(message) {
     const matches = CLOSE_KEYWORDS.map(kw => message.matchAll(kw));
     return matches
         .map(matchList => Array.from(matchList, m => parseInt(m[1])))
         .flat();
+}
+function detectForgejo(serverTypeInput, env = process.env) {
+    const normalized = (serverTypeInput || "auto").toLowerCase();
+    if (!VALID_SERVER_TYPES.has(normalized)) {
+        core.warning(`Unrecognized server_type "${serverTypeInput}", falling back to auto-detection.`);
+    }
+    if (normalized === "forgejo" || normalized === "gitea") {
+        return true;
+    }
+    if (normalized === "github") {
+        return false;
+    }
+    // Auto-detect Forgejo/Gitea via runner env vars or /api/v1 base URL (GHES uses /api/v3)
+    if (Boolean(env.GITEA_ACTIONS) || Boolean(env.FORGEJO_ACTIONS)) {
+        return true;
+    }
+    const apiUrl = (env.GITHUB_API_URL || "").replace(/\/+$/, "");
+    return apiUrl.endsWith("/api/v1");
 }
 /**
  * The main function for the action.
@@ -29998,8 +30019,15 @@ async function run() {
         }
         const label = core.getInput("label");
         const token = core.getInput("token");
-        const excludeBots = core.getInput("exclude_bots");
-        const octokit = github.getOctokit(token);
+        const excludeBots = core.getInput("exclude_bots")
+            ? core.getBooleanInput("exclude_bots")
+            : true;
+        const serverTypeInput = core.getInput("server_type") || "auto";
+        const labelColor = core.getInput("label_color");
+        const isForgejo = detectForgejo(serverTypeInput);
+        core.info(`Running in ${isForgejo ? "Forgejo/Gitea" : "GitHub"} mode.`);
+        const baseUrl = process.env.GITHUB_API_URL;
+        const octokit = github.getOctokit(token, baseUrl ? { baseUrl } : undefined);
         // Debug logs are only output if the `ACTIONS_STEP_DEBUG` secret is true
         core.debug(`Applying label "${label}" to issues and PRs committed in ${branch} ...`);
         const reqArgs = {
@@ -30009,27 +30037,108 @@ async function run() {
         const pushPayload = github.context.payload;
         let pullRequests = [];
         let closedIssues = [];
-        // Don't use github.context.payload.commits because it's limited to 20 entries.
-        for await (const response of octokit.paginate.iterator(octokit.rest.repos.compareCommitsWithBasehead, {
-            ...reqArgs,
-            basehead: `${pushPayload.before}...${pushPayload.after}`
-        })) {
-            for (const commit of response.data.commits) {
-                if (excludeBots && commit.author && commit.author.type === "Bot") {
+        const commitShas = new Set();
+        // Compare commits between before and after if valid basehead
+        if (pushPayload.before &&
+            pushPayload.before !== "0000000000000000000000000000000000000000") {
+            try {
+                for await (const response of octokit.paginate.iterator(octokit.rest.repos.compareCommitsWithBasehead, {
+                    ...reqArgs,
+                    basehead: `${pushPayload.before}...${pushPayload.after}`
+                })) {
+                    const page = response.data;
+                    const commits = Array.isArray(page)
+                        ? page
+                        : (page.commits ?? []);
+                    for (const commit of commits) {
+                        if (excludeBots && commit.author?.type === "Bot") {
+                            continue;
+                        }
+                        if (commit.sha) {
+                            commitShas.add(commit.sha);
+                        }
+                        if (commit.commit?.message) {
+                            closedIssues = [
+                                ...closedIssues,
+                                ...getClosedIssues(commit.commit.message)
+                            ];
+                        }
+                        if (!isForgejo && commit.sha) {
+                            try {
+                                const pullRequestsResponse = await octokit.rest.repos.listPullRequestsAssociatedWithCommit({
+                                    ...reqArgs,
+                                    commit_sha: commit.sha
+                                });
+                                pullRequests = [
+                                    ...pullRequests,
+                                    ...pullRequestsResponse.data.map(pr => pr.number)
+                                ];
+                            }
+                            catch (prErr) {
+                                core.debug(`Could not fetch PRs for commit ${commit.sha}: ${prErr}`);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (err) {
+                core.warning(`Error comparing commits: ${err}`);
+            }
+        }
+        // Fallback: if no commit SHAs collected from compare, check push payload commits
+        if (commitShas.size === 0 && pushPayload.commits) {
+            for (const commit of pushPayload.commits) {
+                if (excludeBots &&
+                    (commit.author?.username?.includes("[bot]") ||
+                        commit.author?.name?.includes("[bot]"))) {
                     continue;
                 }
-                const pullRequestsResponse = await octokit.rest.repos.listPullRequestsAssociatedWithCommit({
+                if (commit.id)
+                    commitShas.add(commit.id);
+                if (commit.message) {
+                    closedIssues = [...closedIssues, ...getClosedIssues(commit.message)];
+                }
+            }
+        }
+        // On Forgejo/Gitea, scan recently closed PRs instead of /commits/{sha}/pull
+        // to avoid historical Forgejo commit-PR lookup bugs (forgejo#4025, #4190)
+        // and retain compatibility with older Gitea/Forgejo versions.
+        if (isForgejo && commitShas.size > 0) {
+            try {
+                const unmatchedShas = new Set(commitShas);
+                let pageCount = 0;
+                const pullsRoute = ["GET", "/repos/{owner}/{repo}/pulls"].join(" ");
+                for await (const response of octokit.paginate.iterator(pullsRoute, {
                     ...reqArgs,
-                    commit_sha: commit.sha
-                });
-                pullRequests = [
-                    ...pullRequests,
-                    ...pullRequestsResponse.data.map(pr => pr.number)
-                ];
-                closedIssues = [
-                    ...closedIssues,
-                    ...getClosedIssues(commit.commit.message)
-                ];
+                    state: "closed",
+                    sort: "recentclose",
+                    limit: 50
+                })) {
+                    const prs = response.data;
+                    for (const pr of prs) {
+                        if (pr.base?.ref && pr.base.ref !== branch) {
+                            continue;
+                        }
+                        const mergeSha = pr.merge_commit_sha;
+                        const headSha = pr.head?.sha;
+                        const matchedMerge = mergeSha && unmatchedShas.has(mergeSha);
+                        const matchedHead = headSha && unmatchedShas.has(headSha);
+                        if (matchedMerge || matchedHead) {
+                            pullRequests.push(pr.number);
+                            if (matchedMerge)
+                                unmatchedShas.delete(mergeSha);
+                            if (matchedHead)
+                                unmatchedShas.delete(headSha);
+                        }
+                    }
+                    pageCount += 1;
+                    if (unmatchedShas.size === 0 || pageCount >= MAX_FORGEJO_PR_PAGES) {
+                        break;
+                    }
+                }
+            }
+            catch (err) {
+                core.warning(`Failed to fetch closed PRs on Forgejo: ${err}`);
             }
         }
         core.debug(`PRs: ${JSON.stringify(pullRequests)}`);
@@ -30038,23 +30147,51 @@ async function run() {
             ...new Set([...pullRequests, ...closedIssues])
         ];
         if (applyLabelOn.length === 0) {
+            core.info("No issues or pull requests found to label.");
             return;
         }
-        const existingLabels = (await octokit.rest.issues.listLabelsForRepo({ ...reqArgs })).data.map(l => l.name);
-        if (!existingLabels.includes(label)) {
-            await octokit.rest.issues.createLabel({
+        const existingLabels = await octokit.paginate(octokit.rest.issues.listLabelsForRepo, { ...reqArgs });
+        let labelObj = existingLabels.find(l => l.name.toLowerCase() === label.toLowerCase());
+        if (!labelObj) {
+            core.info(`Label "${label}" does not exist. Creating it...`);
+            const createParams = {
                 ...reqArgs,
                 name: label
-            });
+            };
+            if (labelColor) {
+                // GitHub's createLabel rejects a leading '#', whereas Forgejo accepts it
+                createParams.color = isForgejo
+                    ? labelColor
+                    : labelColor.replace(/^#/, "");
+            }
+            else if (isForgejo) {
+                // Forgejo's CreateLabelOption requires a color field
+                createParams.color = DEFAULT_FORGEJO_LABEL_COLOR;
+            }
+            const created = await octokit.rest.issues.createLabel(createParams);
+            labelObj = created.data;
         }
         for (const issueOrPR of applyLabelOn) {
             core.info(`Applying label "${label}" on #${issueOrPR}`);
             try {
-                await octokit.rest.issues.addLabels({
-                    ...reqArgs,
-                    issue_number: issueOrPR,
-                    labels: [label]
-                });
+                if (isForgejo) {
+                    // Forgejo API expects array of label IDs
+                    await octokit.request({
+                        method: "POST",
+                        url: "/repos/{owner}/{repo}/issues/{issue_number}/labels",
+                        ...reqArgs,
+                        issue_number: issueOrPR,
+                        labels: [labelObj.id]
+                    });
+                }
+                else {
+                    // GitHub API expects array of label names
+                    await octokit.rest.issues.addLabels({
+                        ...reqArgs,
+                        issue_number: issueOrPR,
+                        labels: [labelObj.name]
+                    });
+                }
             }
             catch (error) {
                 if (error instanceof Error)
@@ -30068,7 +30205,9 @@ async function run() {
             core.setFailed(error.message);
     }
 }
-run();
+if (!process.env.JEST_WORKER_ID) {
+    run();
+}
 
 
 /***/ }),
@@ -31979,8 +32118,7 @@ module.exports = parseParams
 /******/ 	}
 /******/ 	
 /************************************************************************/
-/******/ 	/* webpack/runtime/compat */
-/******/ 	
+/******/ 	/* webpack/runtime/asset-relocator-loader */
 /******/ 	if (typeof __nccwpck_require__ !== 'undefined') __nccwpck_require__.ab = __dirname + "/";
 /******/ 	
 /************************************************************************/
